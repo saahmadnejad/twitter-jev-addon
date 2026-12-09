@@ -1,0 +1,44 @@
+{
+  "manifest_version": 3,
+  "name": "Twitter/X Jev Curator",
+  "version": "1.0.0",
+  "description": "Like/dislike tweets in browser storage and predict future tweet preferences with Jev.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "twitter-jev-curator@local.addon",
+      "strict_min_version": "109.0"
+    }
+  },
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://opencode.ai/*",
+    "https://x.com/*",
+    "https://twitter.com/*"
+  ],
+  "background": {
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://x.com/*",
+        "https://twitter.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "css": [
+        "styles.css"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Twitter/X Jev Curator"
+  }
+}

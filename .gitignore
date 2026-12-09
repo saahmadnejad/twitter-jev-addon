@@ -1,0 +1,14 @@
+# Local secret files (if ever created)
+.env
+.env.*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Packaged add-on artifacts
+*.xpi
+*.zip
+web-ext-artifacts/
