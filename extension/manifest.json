@@ -19,6 +19,7 @@
   ],
   "background": {
     "scripts": [
+      "tag_scoring.js",
       "background.js"
     ]
   },

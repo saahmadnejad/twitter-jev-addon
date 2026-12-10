@@ -2,9 +2,16 @@ const ZEN_SYSTEMONE_URL = "https://opencode.ai/zen/v1/systemone";
 const DEFAULT_MODEL = "jev-1.13-free";
 const MAX_EXAMPLES_PER_LABEL = 10;
 const MAX_CACHED_DECISIONS = 100;
-
+const MAX_COUNTED_VOTES = 200;
 const MAX_TAGS_PER_TWEET = 3;
 const MIN_TAG_PROBABILITY = 0.08;
+
+const {
+  applyVoteToTagStats,
+  computeTagAffinity,
+  blendScores,
+  summarizeTagStats,
+} = globalThis.TagScoring;
 
 const TOPIC_CRITERIA = {
   ai_ml: "Artificial intelligence, machine learning, LLMs, or neural networks",
@@ -97,14 +104,27 @@ function pruneFeedback(feedbackMap) {
   return kept;
 }
 
-function pruneDecisions(decisionsMap) {
-  const entries = Object.entries(decisionsMap);
-  if (entries.length <= MAX_CACHED_DECISIONS) return decisionsMap;
+function pruneByUpdatedAt(map, maxEntries) {
+  const entries = Object.entries(map);
+  if (entries.length <= maxEntries) return map;
 
   entries.sort((a, b) =>
     (b[1].updated_at || "").localeCompare(a[1].updated_at || "")
   );
-  return Object.fromEntries(entries.slice(0, MAX_CACHED_DECISIONS));
+  return Object.fromEntries(entries.slice(0, maxEntries));
+}
+
+function extractTagsFromTopicAnswer(topicAns) {
+  const probs =
+    topicAns?.probabilities && typeof topicAns.probabilities === "object"
+      ? Object.entries(topicAns.probabilities)
+          .filter(([, p]) => Number(p) >= MIN_TAG_PROBABILITY)
+          .sort((a, b) => Number(b[1]) - Number(a[1]))
+          .slice(0, MAX_TAGS_PER_TWEET)
+          .map(([k]) => k)
+      : [];
+  const topChoice = String(topicAns?.choice || "").trim();
+  return probs.length > 0 ? probs : topChoice ? [topChoice] : [];
 }
 
 function formatTweetLine(item) {
@@ -123,8 +143,15 @@ function formatTweetLine(item) {
   return `- @${item.author || "unknown"}${metaStr}: ${snippet}`;
 }
 
-function buildJevState(candidate, likedItems, dislikedItems) {
+function buildJevState(candidate, likedItems, dislikedItems, tagStats) {
   const parts = [];
+
+  const tagSummaryText = summarizeTagStats(tagStats, 6).stateText;
+  if (tagSummaryText) {
+    parts.push("User's Historical Tag Preferences:");
+    parts.push(tagSummaryText);
+    parts.push("");
+  }
 
   if (likedItems.length > 0) {
     parts.push("Recent tweets the user LIKED:");
@@ -165,11 +192,83 @@ function getCounts(feedbackMap, decisionsMap) {
   };
 }
 
+async function callJevSystemOne(apiKey, model, state, questions) {
+  const resp = await fetch(ZEN_SYSTEMONE_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: model || DEFAULT_MODEL,
+      state,
+      questions,
+    }),
+  });
+
+  const data = await resp.json();
+  if (!resp.ok) {
+    const detailMsg = Array.isArray(data?.detail) ? data.detail[0]?.msg : "";
+    throw new Error(data?.error?.message || data?.error || detailMsg || `HTTP ${resp.status}`);
+  }
+  return data;
+}
+
+async function inferTagsInBackground(tweetId, payload) {
+  try {
+    const { apiKey, jevModel } = await storageGet({
+      apiKey: "",
+      jevModel: DEFAULT_MODEL,
+    });
+    const cleanKey = String(apiKey || "").trim();
+    if (!cleanKey) return;
+
+    const state = `Tweet to classify:\n${formatTweetLine(payload)}`;
+    const data = await callJevSystemOne(cleanKey, jevModel, state, {
+      topic: {
+        type: "choice",
+        criteria: TOPIC_CRITERIA,
+      },
+    });
+    const tags = extractTagsFromTopicAnswer(data?.answers?.topic);
+    if (tags.length === 0) return;
+
+    const { feedback, countedVotes, tagStats } = await storageGet({
+      feedback: {},
+      countedVotes: {},
+      tagStats: {},
+    });
+
+    const currentVote = countedVotes[tweetId];
+    if (!currentVote) return;
+
+    const nextVote = {
+      label: currentVote.label,
+      tags,
+      updated_at: new Date().toISOString(),
+    };
+    const nextTagStats = applyVoteToTagStats(tagStats, currentVote, nextVote);
+    countedVotes[tweetId] = nextVote;
+    if (feedback[tweetId]) {
+      feedback[tweetId].tags = tags;
+    }
+
+    await storageSet({
+      feedback,
+      countedVotes: pruneByUpdatedAt(countedVotes, MAX_COUNTED_VOTES),
+      tagStats: nextTagStats,
+    });
+  } catch (err) {
+    console.warn("[Twitter Jev Addon] Background tag inference skipped:", err.message);
+  }
+}
+
 async function handleGetState(limit = 15) {
-  const { apiKey, feedback, decisions } = await storageGet({
+  const { apiKey, feedback, decisions, tagStats } = await storageGet({
     apiKey: "",
     feedback: {},
     decisions: {},
+    tagStats: {},
   });
 
   const sorted = Object.values(feedback).sort((a, b) =>
@@ -180,7 +279,13 @@ async function handleGetState(limit = 15) {
     hasApiKey: Boolean(apiKey && apiKey.trim()),
     counts: getCounts(feedback, decisions),
     recentFeedback: sorted.slice(0, limit),
+    tagSummary: summarizeTagStats(tagStats, 6),
   };
+}
+
+async function handleResetTagStats() {
+  await storageSet({ tagStats: {}, countedVotes: {}, decisions: {} });
+  return { reset: true };
 }
 
 async function handleSaveApiKey(apiKey) {
@@ -200,17 +305,33 @@ async function handleSaveFeedback(payload) {
     throw new Error("label must be like, dislike, or remove");
   }
 
-  const { feedback, decisions } = await storageGet({ feedback: {}, decisions: {} });
+  const { feedback, decisions, countedVotes, tagStats } = await storageGet({
+    feedback: {},
+    decisions: {},
+    countedVotes: {},
+    tagStats: {},
+  });
+
+  const prevVote = countedVotes[tweetId] || null;
+  let nextTagStats = tagStats;
+  let shouldInferTags = false;
 
   if (label === "remove") {
     delete feedback[tweetId];
+    delete countedVotes[tweetId];
+    nextTagStats = applyVoteToTagStats(tagStats, prevVote, null);
   } else {
     if (!text) throw new Error("text is required");
-    const existingTags = Array.isArray(decisions[tweetId]?.tags)
-      ? decisions[tweetId].tags
-      : decisions[tweetId]?.tag
-        ? [decisions[tweetId].tag]
-        : [];
+    const existingTags =
+      (Array.isArray(decisions[tweetId]?.tags) && decisions[tweetId].tags.length
+        ? decisions[tweetId].tags
+        : null) ||
+      (Array.isArray(feedback[tweetId]?.tags) && feedback[tweetId].tags.length
+        ? feedback[tweetId].tags
+        : null) ||
+      (Array.isArray(prevVote?.tags) && prevVote.tags.length ? prevVote.tags : []);
+
+    const now = new Date().toISOString();
     feedback[tweetId] = {
       tweet_id: tweetId,
       author,
@@ -224,13 +345,27 @@ async function handleSaveFeedback(payload) {
       text,
       url,
       label,
-      updated_at: new Date().toISOString(),
+      updated_at: now,
     };
+
+    const nextVote = { label, tags: existingTags, updated_at: now };
+    nextTagStats = applyVoteToTagStats(tagStats, prevVote, nextVote);
+    countedVotes[tweetId] = nextVote;
+    shouldInferTags = existingTags.length === 0;
   }
 
   delete decisions[tweetId];
   const prunedFeedback = pruneFeedback(feedback);
-  await storageSet({ feedback: prunedFeedback, decisions });
+  await storageSet({
+    feedback: prunedFeedback,
+    decisions,
+    countedVotes: pruneByUpdatedAt(countedVotes, MAX_COUNTED_VOTES),
+    tagStats: nextTagStats,
+  });
+
+  if (shouldInferTags) {
+    void inferTagsInBackground(tweetId, payload);
+  }
 
   return {
     tweet_id: tweetId,
@@ -266,6 +401,8 @@ async function handleLookupTweets(tweetIds) {
           : [];
       decResult[id] = {
         noul: decisions[id].noul,
+        jevNoul: decisions[id].jevNoul,
+        tagAffinity: decisions[id].tagAffinity,
         verdict: decisions[id].verdict,
         tags: decTags,
       };
@@ -282,11 +419,12 @@ async function handleDecideTweet(payload) {
 
   if (!tweetId || !text) throw new Error("tweet_id and text are required");
 
-  const { apiKey, jevModel, feedback, decisions } = await storageGet({
+  const { apiKey, jevModel, feedback, decisions, tagStats } = await storageGet({
     apiKey: "",
     jevModel: DEFAULT_MODEL,
     feedback: {},
     decisions: {},
+    tagStats: {},
   });
 
   if (feedback[tweetId]) {
@@ -317,6 +455,8 @@ async function handleDecideTweet(payload) {
       source: "cache",
       verdict: decisions[tweetId].verdict,
       noul: decisions[tweetId].noul,
+      jevNoul: decisions[tweetId].jevNoul,
+      tagAffinity: decisions[tweetId].tagAffinity,
       tags: decTags,
     };
   }
@@ -336,70 +476,48 @@ async function handleDecideTweet(payload) {
     .filter((item) => item.label === "dislike")
     .slice(0, MAX_EXAMPLES_PER_LABEL);
 
-  const state = buildJevState(payload, likedItems, dislikedItems);
-
-  const resp = await fetch(ZEN_SYSTEMONE_URL, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${cleanKey}`,
-      "Content-Type": "application/json",
+  const state = buildJevState(payload, likedItems, dislikedItems, tagStats);
+  const data = await callJevSystemOne(cleanKey, jevModel, state, {
+    should_like: {
+      type: "noul",
+      instructions:
+        "Based on the user's historical tag preferences, recent liked/disliked tweets, and metadata, would the user like this candidate tweet?",
     },
-    body: JSON.stringify({
-      model: jevModel || DEFAULT_MODEL,
-      state,
-      questions: {
-        should_like: {
-          type: "noul",
-          instructions:
-            "Based on the user's recent liked and disliked tweets and their metadata, would the user like this candidate tweet?",
-        },
-        topic: {
-          type: "choice",
-          criteria: TOPIC_CRITERIA,
-        },
-      },
-    }),
+    topic: {
+      type: "choice",
+      criteria: TOPIC_CRITERIA,
+    },
   });
 
-  const data = await resp.json();
-  if (!resp.ok) {
-    const detailMsg = Array.isArray(data?.detail) ? data.detail[0]?.msg : "";
-    throw new Error(data?.error?.message || data?.error || detailMsg || `HTTP ${resp.status}`);
-  }
-
-  const noul = Number(data?.answers?.should_like?.noul);
-  if (!Number.isFinite(noul)) {
+  const jevNoul = Number(data?.answers?.should_like?.noul);
+  if (!Number.isFinite(jevNoul)) {
     throw new Error("Unexpected Jev response format");
   }
 
-  const topicAns = data?.answers?.topic;
-  const probs = topicAns?.probabilities && typeof topicAns.probabilities === "object"
-    ? Object.entries(topicAns.probabilities)
-        .filter(([, p]) => Number(p) >= MIN_TAG_PROBABILITY)
-        .sort((a, b) => Number(b[1]) - Number(a[1]))
-        .slice(0, MAX_TAGS_PER_TWEET)
-        .map(([k]) => k)
-    : [];
-  const topChoice = String(topicAns?.choice || "").trim();
-  const tags = probs.length > 0 ? probs : topChoice ? [topChoice] : [];
-
-  const verdict = scoreToVerdict(noul);
+  const tags = extractTagsFromTopicAnswer(data?.answers?.topic);
+  const tagAffinity = computeTagAffinity(tagStats, tags);
+  const finalNoul = blendScores(jevNoul, tagAffinity);
+  const verdict = scoreToVerdict(finalNoul);
 
   decisions[tweetId] = {
-    noul,
+    noul: finalNoul,
+    jevNoul,
+    tagAffinity,
     verdict,
     tags,
     feedbackCount: totalFeedback,
     updated_at: new Date().toISOString(),
   };
 
-  await storageSet({ decisions: pruneDecisions(decisions) });
+  await storageSet({ decisions: pruneByUpdatedAt(decisions, MAX_CACHED_DECISIONS) });
 
   return {
     tweet_id: tweetId,
     source: data.model || jevModel || DEFAULT_MODEL,
     verdict,
-    noul,
+    noul: finalNoul,
+    jevNoul,
+    tagAffinity,
     tags,
     usage: data.usage,
   };
@@ -410,10 +528,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     switch (message.type) {
       case "GET_STATE":
         return await handleGetState(message.limit || 15);
+      case "RESET_TAG_STATS":
+        return await handleResetTagStats();
       case "SAVE_API_KEY":
         return await handleSaveApiKey(message.apiKey);
       case "SAVE_FEEDBACK":
         return await handleSaveFeedback(message.payload);
+      case "LOOKUP_POSTS":
       case "LOOKUP_TWEETS":
         return await handleLookupTweets(message.tweetIds);
       case "DECIDE_TWEET":

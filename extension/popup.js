@@ -8,6 +8,8 @@ const dislikesCount = document.getElementById("dislikes-count");
 const decisionsCount = document.getElementById("decisions-count");
 const autoEvalEl = document.getElementById("auto-eval");
 const dimDislikesEl = document.getElementById("dim-dislikes");
+const tagStatsEl = document.getElementById("tag-stats");
+const resetTagsBtn = document.getElementById("reset-tags-btn");
 const recentList = document.getElementById("recent-list");
 
 function sendMessage(message) {
@@ -58,6 +60,32 @@ clearKeyBtn.addEventListener("click", async () => {
   refresh();
 });
 
+resetTagsBtn.addEventListener("click", async () => {
+  await sendMessage({ type: "RESET_TAG_STATS" });
+  refresh();
+});
+
+function renderTagSummary(tagSummary) {
+  tagStatsEl.innerHTML = "";
+  const liked = tagSummary?.topLiked || [];
+  const disliked = tagSummary?.topDisliked || [];
+  if (liked.length === 0 && disliked.length === 0) {
+    tagStatsEl.textContent = "No tag stats yet. Rate tweets to build tag preferences.";
+    return;
+  }
+
+  if (liked.length > 0) {
+    const line = document.createElement("div");
+    line.textContent = `👍 ${liked.map((e) => `#${e.tag} (${e.likes}👍/${e.dislikes}👎)`).join(", ")}`;
+    tagStatsEl.appendChild(line);
+  }
+  if (disliked.length > 0) {
+    const line = document.createElement("div");
+    line.textContent = `👎 ${disliked.map((e) => `#${e.tag} (${e.likes}👍/${e.dislikes}👎)`).join(", ")}`;
+    tagStatsEl.appendChild(line);
+  }
+}
+
 async function refresh() {
   try {
     const state = await sendMessage({ type: "GET_STATE", limit: 15 });
@@ -72,6 +100,7 @@ async function refresh() {
     likesCount.textContent = state.counts.likes;
     dislikesCount.textContent = state.counts.dislikes;
     decisionsCount.textContent = state.counts.decisions;
+    renderTagSummary(state.tagSummary);
 
     recentList.innerHTML = "";
     if (!state.recentFeedback.length) {

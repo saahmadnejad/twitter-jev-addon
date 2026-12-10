@@ -129,6 +129,7 @@
 
     if (!decision) {
       badge.textContent = "Jev: Check";
+      badge.title = "Click to evaluate this tweet with Jev";
       renderTags(tagsEl, []);
       entry.hasDecision = false;
       return;
@@ -140,9 +141,21 @@
       : decision.tag
         ? [decision.tag]
         : [];
+    entry.currentTags = tags;
     renderTags(tagsEl, tags);
 
     const pct = Math.round((decision.noul ?? 0.5) * 100);
+    if (
+      decision.jevNoul !== undefined &&
+      decision.tagAffinity !== null &&
+      decision.tagAffinity !== undefined
+    ) {
+      const jevPct = Math.round(decision.jevNoul * 100);
+      const tagPct = Math.round(decision.tagAffinity * 100);
+      badge.title = `Jev: ${jevPct}% • Tags: ${tagPct}% → Final: ${pct}%`;
+    } else {
+      badge.title = "Click to re-evaluate this tweet with Jev";
+    }
     if (decision.verdict === "like") {
       badge.textContent = `Jev: 👍 Like (${pct}%)`;
       badge.classList.add("tjev-badge-like");
@@ -177,6 +190,7 @@
         applyDecisionUI(entry, {
           verdict: nextLabel,
           noul: nextLabel === "like" ? 1.0 : 0.0,
+          tags: entry.currentTags || [],
         });
       } else {
         applyDecisionUI(entry, null);
@@ -213,8 +227,15 @@
           applyDecisionUI(entry, decision);
         })
         .catch((err) => {
-          entry.badge.textContent = "Jev: Error";
-          entry.badge.title = err.message;
+          const msg = err.message || "";
+          if (msg.includes("API key not set")) {
+            entry.badge.textContent = "Jev: No Key";
+          } else if (msg.includes("Free usage limit") || msg.includes("429")) {
+            entry.badge.textContent = "Jev: Rate Limit";
+          } else {
+            entry.badge.textContent = "Jev: Error";
+          }
+          entry.badge.title = msg;
         })
         .finally(() => {
           activeRequests -= 1;
